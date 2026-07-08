@@ -1,0 +1,46 @@
+/**:  # Fast-LIO config for H1 simulation
+    ros__parameters:
+        feature_extract_enable: false
+        point_filter_num: 6
+        max_iteration: 5
+        filter_size_surf: 0.15
+        filter_size_map: 0.3
+        cube_side_length: 300.0
+
+        common:
+            lid_topic: "/livox/lidar/pointcloud"
+            imu_topic: "/imu/data"
+            time_sync_en: false
+            time_offset_lidar_to_imu: 0.0
+
+        preprocess:
+            lidar_type: 0           # PointCloud2 direct, no converter needed
+            scan_line: 4
+            blind: 0.5
+            timestamp_unit: 0
+            scan_rate: 10
+
+        mapping:
+            acc_cov: 0.01
+            gyr_cov: 0.01
+            b_acc_cov: 0.0001
+            b_gyr_cov: 0.0001
+            fov_degree: 360.0
+            det_range: 40.0
+            extrinsic_est_en: false
+            # LiDAR in IMU frame = LIDAR_OFFSET - IMU_OFFSET = (0.3,0,0.8) - (0,0,0.4) = (0.3,0,0.4)
+            extrinsic_T: [0.3, 0.0, 0.4]
+            extrinsic_R: [1., 0., 0.,
+                          0., 1., 0.,
+                          0., 0., 1.]
+
+        publish:
+            path_en: true
+            map_en: true
+            scan_publish_en: true
+            dense_publish_en: false
+            scan_bodyframe_pub_en: false
+
+        pcd_save:
+            pcd_save_en: true
+            interval: -1

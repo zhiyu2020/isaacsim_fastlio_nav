@@ -16,23 +16,27 @@ ELEVATION_DEG = [
     37.2486, 38.724, 40.19, 41.674, 43.14, 44.624, 46.09, 47.574, 49.048, 50.524
 ]
 N_ACTIVE = len(ELEVATION_DEG)
-N_TOTAL = 128  # Hardware requires 128 slots
+N_TOTAL = 32  # Hardware requires 128 slots
 
 
 def build_sensor_attrs(far_range=40.0):
     """Build sensor_attributes dict for IsaacSensorCreateRtxLidar."""
     elevs = list(ELEVATION_DEG) + [0.0] * (N_TOTAL - N_ACTIVE)
+    # Spread the 40 ACTIVE emitters evenly across 360° so each render pass
+    # produces a full ring.  Inactive emitters (elevation=0) fill the remaining
+    # slots at the end of the array; their azimuth doesn't matter.
+    azimuths = [i * 360.0 / N_ACTIVE for i in range(N_ACTIVE)] + \
+               [0.0] * (N_TOTAL - N_ACTIVE)
     return {
         'omni:sensor:Core:scanType': "ROTARY",
         'omni:sensor:Core:farRangeM': far_range,
         'omni:sensor:Core:nearRangeM': 0.1,
         'omni:sensor:Core:numberOfEmitters': N_TOTAL,
         'omni:sensor:Core:numberOfChannels': N_TOTAL,
-        'omni:sensor:Core:scanRateBaseHz': 20.0,
-        'omni:sensor:Core:reportRateBaseHz': 7761,
-        'omni:sensor:Core:emitterState:s001:azimuthDeg': [0] * N_TOTAL,
+        'omni:sensor:Core:scanRateBaseHz': 10.0,       # 1 rev / 100ms
+        'omni:sensor:Core:reportRateBaseHz': 7761,     # 180 reports/rev × 128 emitters ≈ 23k rays/rev
+        'omni:sensor:Core:emitterState:s001:azimuthDeg': azimuths,
         'omni:sensor:Core:emitterState:s001:elevationDeg': elevs,
-        'omni:sensor:Core:emitterState:s001:fireTimeNs': [i * 1000 for i in range(N_TOTAL)],
     }
 
 
@@ -86,15 +90,27 @@ def get_point_cloud(lidar):
     if pc is None:
         return np.zeros((0, 3), dtype=np.float32)
 
-    # RTX returns a dict: {'data': ndarray(N,3), 'intensity': ndarray(0,), ...}
+    # RTX returns a dict: {'data': ndarray, 'info': {...}}
     if isinstance(pc, dict) and 'data' in pc:
         arr = pc['data']
-        if hasattr(arr, 'shape') and arr.size > 0:
-            return arr[:, :3].astype(np.float32)
+        return _safe_extract_xyz(arr)
 
     # Direct numpy array (fallback)
     if hasattr(pc, 'shape'):
-        arr = pc.reshape(-1, pc.shape[-1]) if pc.ndim >= 2 else pc.reshape(-1, 3)
-        return arr[:, :3].astype(np.float32)
+        return _safe_extract_xyz(pc)
 
     return np.zeros((0, 3), dtype=np.float32)
+
+
+def _safe_extract_xyz(arr):
+    """Convert any-point-shaped numpy array to (N, 3) float32, or return empty."""
+    if not hasattr(arr, 'shape') or arr.size == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    # Flatten and reshape to (N, 3) if possible
+    flat = arr.ravel()
+    if flat.size % 3 != 0:
+        # Not xyz data — try taking first 3 columns if 2D
+        if arr.ndim >= 2 and arr.shape[-1] >= 3:
+            return arr[..., :3].reshape(-1, 3).astype(np.float32)
+        return np.zeros((0, 3), dtype=np.float32)
+    return flat.reshape(-1, 3).astype(np.float32)

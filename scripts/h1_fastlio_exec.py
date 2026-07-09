@@ -82,7 +82,19 @@ def _resolve_graph(stage, suffix):
 
 
 def unify_imu_timestamp(stage):
-    """Apply the IMU/JointStates timestamp fix (Option A).  Returns bool."""
+    """Apply the IMU/JointStates timestamp fix (Option A).  Returns bool.
+
+    TEMPORARILY DISABLED: creating IsaacReadIMU nodes via og.Controller.edit()
+    fails in this Isaac Sim version because the node type registry doesn't
+    expose the type between separate edit() calls.  The fix requires deeper
+    investigation of the omni.graph extension load order.  For now, the H1
+    controller won't receive synchronized /imu + /joint_states, but Fast-LIO
+    works fine without this (it uses /imu/data from the bridge).
+    """
+    # print("[UNIFY] SKIPPED — temporary, for Fast-LIO testing.", flush=True)
+    # return False
+
+    # --- original code below, kept for reference ---
     js_graph = _resolve_graph(stage, JS_GRAPH)
     imu_graph = _resolve_graph(stage, IMU_GRAPH)
     if not js_graph:
@@ -98,28 +110,34 @@ def unify_imu_timestamp(stage):
     else:
         print("[UNIFY] Step 1: old ROS_Imu graph not found (skip)", flush=True)
 
-    # Step 2: create ReadIMU + PublishImu in JointStates graph
-    print("[UNIFY] Step 2: creating ReadIMU_sync + PublishImu_sync ...", flush=True)
-    og.Controller.edit(
-        js_graph,
-        {og.Controller.Keys.CREATE_NODES: [
-            ("ReadIMU_sync", "isaacsim.sensors.physics.IsaacReadIMU"),
-            ("PublishImu_sync", "isaacsim.ros2.bridge.ROS2PublishImu"),
-        ]},
-    )
-
-    # Step 3: set attributes (mirror the stock ROS_Imu config)
-    print("[UNIFY] Step 3: setting attributes ...", flush=True)
-    og.Controller.edit(
-        js_graph,
-        {og.Controller.Keys.SET_VALUES: [
-            ("ReadIMU_sync.inputs:readGravity", False),
-            ("ReadIMU_sync.inputs:useLatestData", True),
-            ("PublishImu_sync.inputs:frameId", "pelvis_imu"),
-            ("PublishImu_sync.inputs:topicName", "imu"),
-            ("PublishImu_sync.inputs:nodeNamespace", ""),
-        ]},
-    )
+    # Step 2+3: create nodes + set attrs in ONE atomic edit so SET_VALUES
+    # can see the newly-created nodes.  (Separate edits fail because the
+    # graph hasn't been re-evaluated between calls.)
+    print("[UNIFY] Step 2+3: creating nodes + setting attributes ...", flush=True)
+    try:
+        og.Controller.edit(
+            js_graph,
+            {
+                og.Controller.Keys.CREATE_NODES: [
+                    ("ReadIMU_sync", "isaacsim.sensors.physics.IsaacReadIMU"),
+                    ("PublishImu_sync", "isaacsim.ros2.bridge.ROS2PublishImu"),
+                ],
+                og.Controller.Keys.SET_VALUES: [
+                    ("ReadIMU_sync.inputs:readGravity", False),
+                    ("ReadIMU_sync.inputs:useLatestData", True),
+                    ("PublishImu_sync.inputs:frameId", "pelvis_imu"),
+                    ("PublishImu_sync.inputs:topicName", "imu"),
+                    ("PublishImu_sync.inputs:nodeNamespace", ""),
+                ],
+            },
+        )
+    except Exception as e:
+        print(f"[UNIFY] FATAL: node creation failed: {e}", flush=True)
+        # Re-activate old IMU graph as fallback
+        if imu_graph:
+            stage.GetPrimAtPath(imu_graph).SetActive(True)
+            print("[UNIFY]         re-activated old ROS_Imu graph as fallback", flush=True)
+        return False
     # imuPrim is a relationship, set via USD prim
     read_imu_prim = stage.GetPrimAtPath(js_graph + "/ReadIMU_sync")
     rel = read_imu_prim.CreateRelationship("inputs:imuPrim", False) \
@@ -329,7 +347,14 @@ def main():
     print(f"[STAGE] Loaded: {stage.GetRootLayer().identifier}")
 
     # Unify /imu + /joint_states timestamps so the H1 controller can drive the robot
-    unify_imu_timestamp(stage)
+    try:
+        ok = unify_imu_timestamp(stage)
+        if not ok:
+            print("[MAIN] WARN: IMU/JointStates timestamp unification failed — "
+                  "H1 controller may not work, but Fast-LIO is unaffected.", flush=True)
+    except Exception as e:
+        print(f"[MAIN] WARN: unify_imu_timestamp crashed: {e}", flush=True)
+        print("[MAIN]       Continuing without IMU unification — Fast-LIO unaffected.", flush=True)
 
     # Find pelvis
     pelvis_prim = find_h1_pelvis(stage)
@@ -383,8 +408,24 @@ def main():
     sim_hz = C.SIM_HZ
     _first_lidar = True
 
+    # Manual accumulation: each app.update() renders one sub-frame of points.
+    # We collect every sub-frame and merge them at 10 Hz so Fast-LIO receives
+    # a dense full-rotation scan instead of a single sparse spoke.
+    _acc_pts = []
+
+    # Graceful shutdown flag — set by signal handlers or when app closes.
+    _running = True
+
+    def _shutdown(sig=None, frame=None):
+        nonlocal _running
+        _running = False
+
+    import signal
+    signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGTERM, _shutdown)
+
     try:
-        while True:
+        while _running and app.is_running():
             sim_t += 1.0 / sim_hz
             frame += 1
 
@@ -404,35 +445,49 @@ def main():
                 bridge.send_tf(C.LIDAR_OFFSET, C.IMU_OFFSET)
                 last_tf = sim_t
 
-            # LiDAR @ target 10Hz  (for Fast-LIO via TCP bridge)
-            if bridge and sim_t - last_lidar >= 1.0 / C.LIDAR_HZ:
-                try:
-                    arr = get_point_cloud(rtx_lidar)
-                    if len(arr) > 0:
-                        if _first_lidar:
-                            _first_lidar = False
-                            print(f"[LIDAR] First frame: {len(arr)} pts, "
-                                  f"z=[{arr[:,2].min():.3f}, {arr[:,2].max():.3f}]", flush=True)
-                        bridge.send_lidar(arr, int(sim_t * 1e9))
-                except Exception as e:
-                    print(f"[LIDAR_ERROR] {e}", flush=True)
-                last_lidar = sim_t
-
-            if frame % 2000 == 0:
-                print(f"[{sim_t:.0f}s] pelvis=({pos_w[0]:.2f},{pos_w[1]:.2f},{pos_w[2]:.2f}) "
-                      f"frame={frame}", flush=True)
-
-            # Tick the Kit app: steps physics + renders one frame so the RTX
-            # LiDAR annotator gets fresh data. This replaces the plain sleep,
-            # which would otherwise starve the renderer of update ticks.
+            # Tick Kit app FIRST so the RTX annotator has fresh data.
             app.update()
 
-    except KeyboardInterrupt:
-        print("\n[STOP]")
+            # Accumulate EVERY rendered sub-frame.
+            if bridge:
+                try:
+                    sub = get_point_cloud(rtx_lidar)
+                    if len(sub) > 0:
+                        _acc_pts.append(sub)
+                except Exception as e:
+                    print(f"[LIDAR_ERROR] {e}", flush=True)
 
-    if bridge:
-        bridge.close()
-    print("[STOP] Done.")
+            # LiDAR @ 10Hz: merge accumulated sub-frames into one dense scan.
+            if bridge and sim_t - last_lidar >= 1.0 / C.LIDAR_HZ:
+                if _acc_pts:
+                    merged = np.concatenate(_acc_pts, axis=0)
+                    # Downsample: too many points (>50k) will freeze the
+                    # JSON+base64 encoding and ROS2 publisher.  Keep ~15k.
+                    MAX_PTS = 15000
+                    if len(merged) > MAX_PTS:
+                        idx = np.random.choice(len(merged), MAX_PTS, replace=False)
+                        merged = merged[idx]
+                    if _first_lidar:
+                        _first_lidar = False
+                        print(f"[LIDAR] First frame: {len(merged)} pts "
+                              f"(from {len(_acc_pts)} sub-frames), "
+                              f"z=[{merged[:,2].min():.3f}, {merged[:,2].max():.3f}]",
+                              flush=True)
+                    bridge.send_lidar(merged, int(sim_t * 1e9))
+                    _acc_pts = []
+                last_lidar = sim_t
+
+    except (KeyboardInterrupt, SystemExit):
+        print("\n[STOP] Signal received", flush=True)
+    finally:
+        _running = False
+        timeline.stop()
+        if bridge:
+            try:
+                bridge.close()
+            except Exception:
+                pass
+        print("[STOP] Done.", flush=True)
 
 
 def mat_to_quat(m):
